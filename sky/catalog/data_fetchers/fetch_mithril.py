@@ -68,35 +68,6 @@ def fetch_instance_types(api_key: str, api_url: str) -> List[Dict[str, Any]]:
             f'Failed to fetch instance types: {e}') from e
 
 
-def fetch_instance_pricing(api_key: str, api_url: str,
-                           instance_fid: str) -> float:
-    """Fetch minimum price for an instance type from Mithril Pricing API.
-
-    Args:
-        api_key: API key for authentication
-        api_url: Base URL for the API
-        instance_fid: Instance type FID (e.g., 'it_XqgKWbhZ5gznAYsG')
-
-    Returns:
-        Price in dollars (converted from minimum_price_cents).
-    """
-    endpoint = f'{api_url}/v2/pricing/current'
-
-    try:
-        response = requests.get(
-            endpoint,
-            headers=_get_headers(api_key),
-            params={'instance_type': instance_fid},
-            timeout=60,
-        )
-        response.raise_for_status()
-        data = response.json()
-        return data['minimum_price_cents'] / 100.0
-    except requests.exceptions.RequestException as e:
-        raise mithril_utils.MithrilError(
-            f'Failed to fetch pricing for {instance_fid}: {e}') from e
-
-
 def fetch_spot_availability(api_key: str,
                             api_url: str) -> Dict[str, List[Dict[str, Any]]]:
     """Fetch per-region spot availability and pricing.
@@ -144,12 +115,6 @@ def create_catalog(output_path: str = 'mithril/vms.csv') -> None:
     instance_types = fetch_instance_types(api_key, api_url)
     logger.debug('Found %d instance types.', len(instance_types))
 
-    logger.debug('Fetching pricing for each instance type...')
-    instance_pricing: Dict[str, float] = {}
-    for inst in instance_types:
-        instance_pricing[inst['fid']] = fetch_instance_pricing(
-            api_key, api_url, inst['fid'])
-
     logger.debug('Fetching spot availability...')
     availability = fetch_spot_availability(api_key, api_url)
 
@@ -187,17 +152,17 @@ def create_catalog(output_path: str = 'mithril/vms.csv') -> None:
             gpu_info = (make_gpu_info_json(gpu_name, gpu_count, gpu_memory_gb)
                         if gpu_count else '')
 
-            price = instance_pricing[inst['fid']]
-
             for item in regions_with_prices:
+                # Every Mithril launch is a spot bid, so the on-demand column
+                # carries the spot price too.
                 writer.writerow([
                     instance_type,
                     gpu_name or '',
                     gpu_count or '',
                     vcpus,
                     memory_gb,
-                    price,
-                    price,
+                    item['spot_price'],
+                    item['spot_price'],
                     item['region'],
                     gpu_info,
                 ])
