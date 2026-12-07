@@ -542,8 +542,8 @@ def _get_default_limit_price(instance_type_fid: str, region: str,
     """Pick a limit price just above the current market price.
 
     The market price is the higher of the current spot price and the price
-    needed to win `instance_quantity` instances right now. The result stays
-    within the instance type's minimum and maximum spot price.
+    needed to win `instance_quantity` instances right now. The result is
+    never below the instance type's minimum spot price.
 
     Args:
         instance_type_fid: FID of the instance type to bid on.
@@ -575,10 +575,10 @@ def _get_default_limit_price(instance_type_fid: str, region: str,
             market_cents = max(market_cents, prices[field])
     limit_cents = math.ceil(market_cents *
                             (100 + DEFAULT_LIMIT_PRICE_MARGIN_PERCENT) / 100)
+    # The maximum spot price caps what a winner pays, not which bid wins, so
+    # the bid is not held under it.
     if prices.get('minimum_price_cents') is not None:
         limit_cents = max(limit_cents, prices['minimum_price_cents'])
-    if prices.get('max_spot_price_cents') is not None:
-        limit_cents = min(limit_cents, prices['max_spot_price_cents'])
     return limit_cents / 100
 
 
