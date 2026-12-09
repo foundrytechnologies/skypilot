@@ -550,12 +550,12 @@ def _get_default_limit_price(instance_type_fid: str, region: str,
         region: Region to bid in.
         instance_quantity: Number of instances in the bid.
         last_instance_price: Spot price from the availability record
-            (e.g., '$2.00'). Used alone if current prices cannot be fetched.
+            (e.g., '$2.00'). Used in place of the current spot price when
+            that cannot be fetched.
 
     Returns:
         Limit price per instance per hour in USD.
     """
-    market_cents = round(float(last_instance_price.lstrip('$')) * 100)
     prices: Dict[str, Any] = {}
     try:
         prices = make_request('GET',
@@ -570,9 +570,11 @@ def _get_default_limit_price(instance_type_fid: str, region: str,
         # who can bid may still be refused here.
         logger.debug(f'Could not fetch current prices: {e}')
 
-    for field in ('spot_price_cents', 'dynamic_win_price_cents'):
-        if prices.get(field) is not None:
-            market_cents = max(market_cents, prices[field])
+    market_cents = prices.get('spot_price_cents')
+    if market_cents is None:
+        market_cents = round(float(last_instance_price.lstrip('$')) * 100)
+    if prices.get('dynamic_win_price_cents') is not None:
+        market_cents = max(market_cents, prices['dynamic_win_price_cents'])
     limit_cents = math.ceil(market_cents *
                             (100 + DEFAULT_LIMIT_PRICE_MARGIN_PERCENT) / 100)
     # The maximum spot price caps what a winner pays, not which bid wins, so
