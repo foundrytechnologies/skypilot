@@ -1,10 +1,12 @@
 """Tests for Mithril cloud provider."""
 
+import csv
 import os
 
 import pytest
 
 from sky import clouds
+from sky.catalog.data_fetchers import fetch_mithril
 from sky.clouds import mithril
 from sky.provision.mithril import utils as mithril_utils
 
@@ -363,3 +365,145 @@ profiles:
         with pytest.raises(mithril_utils.MithrilError,
                            match='profile \'nonexistent\' not found'):
             mithril_utils.resolve_current_config()
+
+
+class TestMithrilDefaultLimitPrice:
+    """With no limit price set, the bid sits just above the market price."""
+
+    @pytest.mark.parametrize(
+        'prices, expected',
+        [
+            # Spot price only: 20% above it.
+            ({
+                'spot_price_cents': 199
+            }, 2.39),
+            # Winning the quantity costs more than the spot price.
+            ({
+                'spot_price_cents': 199,
+                'dynamic_win_price_cents': 500
+            }, 6.00),
+            # Win price below the spot price does not lower the bid.
+            ({
+                'spot_price_cents': 800,
+                'dynamic_win_price_cents': 100
+            }, 9.60),
+            # Never below the auction floor.
+            ({
+                'spot_price_cents': 0,
+                'minimum_price_cents': 100
+            }, 1.00),
+            # The spot price cap does not hold the bid down.
+            ({
+                'spot_price_cents': 1500,
+                'max_spot_price_cents': 1500
+            }, 18.00),
+            # No current spot price: use the availability price.
+            ({}, 2.40),
+        ])
+    def test_default_limit_price(self, monkeypatch, prices, expected):
+        calls = []
+
+        def fake_request(method, endpoint, **kwargs):
+            calls.append((method, endpoint, kwargs.get('params')))
+            return prices
+
+        monkeypatch.setattr(mithril_utils, 'make_request', fake_request)
+
+        assert mithril_utils._get_default_limit_price('it_1', 'us-central2-a',
+                                                      2, '$2.00') == expected
+        assert calls == [('GET', '/v2/pricing/current', {
+            'instance_type': 'it_1',
+            'region': 'us-central2-a',
+            'instance_quantity': 2,
+        })]
+
+    def test_falls_back_to_availability_price_when_refused(self, monkeypatch):
+
+        def refuse(*args, **kwargs):
+            raise mithril_utils.MithrilError('403 Forbidden')
+
+        monkeypatch.setattr(mithril_utils, 'make_request', refuse)
+
+        assert mithril_utils._get_default_limit_price('it_1', 'us-central2-a',
+                                                      1, '$2.00') == 2.40
+
+    @pytest.mark.parametrize('limit_price, expected', [
+        (None, '$2.39'),
+        (8.0, '$8.00'),
+    ])
+    def test_bid_limit_price(self, monkeypatch, limit_price, expected):
+        requests = []
+
+        def fake_request(method, endpoint, payload=None, **kwargs):
+            del kwargs  # unused
+            requests.append((method, endpoint, payload))
+            if endpoint == '/v2/pricing/current':
+                return {'spot_price_cents': 199}
+            return {'fid': 'bid_1'}
+
+        monkeypatch.setattr(mithril_utils, 'resolve_current_config',
+                            lambda: {'project_id': 'proj'})
+        monkeypatch.setattr(mithril_utils, '_get_or_create_ssh_key',
+                            lambda public_key: ['key_1'])
+        monkeypatch.setattr(mithril_utils, 'get_instance_types',
+                            lambda: {'it_1': {
+                                'name': 'h100-80gb.sxm.1x'
+                            }})
+        monkeypatch.setattr(
+            mithril_utils, 'get_spot_availability', lambda: [{
+                'region': 'us-central2-a',
+                'instance_type': 'it_1',
+                'last_instance_price': '$1.50',
+            }])
+        monkeypatch.setattr(mithril_utils, 'make_request', fake_request)
+        monkeypatch.setattr(mithril_utils, 'wait_for_bid',
+                            lambda *args, **kwargs: ['inst_1'])
+
+        bid_id, instance_ids = mithril_utils.launch_instances(
+            'h100-80gb.sxm.1x',
+            'cluster',
+            None,
+            'ssh-ed25519 AAAA',
+            limit_price=limit_price)
+
+        assert (bid_id, instance_ids) == ('bid_1', ['inst_1'])
+        bids = [r for r in requests if r[1] == '/v2/spot/bids']
+        assert [payload['limit_price'] for _, _, payload in bids] == [expected]
+        # A limit set by the user needs no price lookup.
+        priced = [r for r in requests if r[1] == '/v2/pricing/current']
+        assert len(priced) == (1 if limit_price is None else 0)
+
+
+class TestMithrilCatalogPrices:
+    """The price list carries the live spot price, not the auction floor."""
+
+    def test_catalog_lists_spot_price(self, monkeypatch, tmp_path):
+        monkeypatch.setattr(
+            mithril_utils, 'resolve_current_config', lambda: {
+                'api_key': 'key',
+                'api_url': 'https://api.example'
+            })
+        monkeypatch.setattr(
+            fetch_mithril, 'fetch_instance_types', lambda api_key, api_url: [{
+                'fid': 'it_1',
+                'name': 'h100-80gb.sxm.1x',
+                'gpu_type': 'H100',
+                'num_gpus': 1,
+                'gpu_memory_gb': 80,
+                'num_cpus': 16,
+                'ram_gb': 128,
+            }])
+        monkeypatch.setattr(
+            fetch_mithril, 'fetch_spot_availability', lambda api_key, api_url:
+            {'it_1': [{
+                'region': 'us-central2-a',
+                'spot_price': 1.99
+            }]})
+
+        output_path = tmp_path / 'mithril' / 'vms.csv'
+        fetch_mithril.create_catalog(str(output_path))
+
+        with open(output_path, encoding='utf-8') as f:
+            [row] = list(csv.DictReader(f))
+        assert (row['Price'], row['SpotPrice'],
+                row['Region']) == ('1.99', '1.99', 'us-central2-a')
