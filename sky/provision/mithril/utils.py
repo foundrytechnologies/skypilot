@@ -1,6 +1,7 @@
 """Mithril API utilities."""
 
 import json
+import math
 import os
 import time
 from typing import Any, Dict, List, Literal, Optional, Tuple
@@ -529,7 +530,58 @@ def get_instance_types() -> Dict[str, Dict[str, Any]]:
     return {it['fid']: it for it in instance_types}
 
 
-DEFAULT_LIMIT_PRICE = 32.00
+# A default bid sits this far above the market price. At the market price it
+# would be the lowest winning bid, so the first small price rise would preempt
+# the instance.
+DEFAULT_LIMIT_PRICE_MARGIN_PERCENT = 20
+
+
+def _get_default_limit_price(instance_type_fid: str, region: str,
+                             instance_quantity: int,
+                             last_instance_price: str) -> float:
+    """Pick a limit price just above the current market price.
+
+    The market price is the higher of the current spot price and the price
+    needed to win `instance_quantity` instances right now. The result is
+    never below the instance type's minimum spot price.
+
+    Args:
+        instance_type_fid: FID of the instance type to bid on.
+        region: Region to bid in.
+        instance_quantity: Number of instances in the bid.
+        last_instance_price: Spot price from the availability record
+            (e.g., '$2.00'). Used in place of the current spot price when
+            that cannot be fetched.
+
+    Returns:
+        Limit price per instance per hour in USD.
+    """
+    prices: Dict[str, Any] = {}
+    try:
+        prices = make_request('GET',
+                              '/v2/pricing/current',
+                              params={
+                                  'instance_type': instance_type_fid,
+                                  'region': region,
+                                  'instance_quantity': instance_quantity,
+                              })
+    except MithrilError as e:
+        # This endpoint needs a permission that bidding does not, so a user
+        # who can bid may still be refused here.
+        logger.debug(f'Could not fetch current prices: {e}')
+
+    market_cents = prices.get('spot_price_cents')
+    if market_cents is None:
+        market_cents = round(float(last_instance_price.lstrip('$')) * 100)
+    if prices.get('dynamic_win_price_cents') is not None:
+        market_cents = max(market_cents, prices['dynamic_win_price_cents'])
+    limit_cents = math.ceil(market_cents *
+                            (100 + DEFAULT_LIMIT_PRICE_MARGIN_PERCENT) / 100)
+    # The maximum spot price caps what a winner pays, not which bid wins, so
+    # the bid is not held under it.
+    if prices.get('minimum_price_cents') is not None:
+        limit_cents = max(limit_cents, prices['minimum_price_cents'])
+    return limit_cents / 100
 
 
 def launch_instances(
@@ -550,8 +602,8 @@ def launch_instances(
         public_key: SSH public key to add to instances.
         instance_quantity: Number of instances to launch.
         volume_ids: Optional list of volume FIDs to attach.
-        limit_price: Maximum price per instance per hour in USD (e.g., 32.00).
-            If not specified, uses the default of $32.00.
+        limit_price: Maximum price per instance per hour in USD (e.g., 8.00).
+            If not specified, bids just above the current market price.
 
     Returns:
         Tuple of (bid_id, list of instance_ids)
@@ -563,41 +615,46 @@ def launch_instances(
     instance_types = get_instance_types()
     availability = get_spot_availability()
 
-    # Build region -> FID mapping for the requested instance type name
-    region_to_fid = {
-        rec['region']:
-        rec['instance_type'] for rec in availability if instance_types.get(
+    # Build region -> availability record mapping for the requested instance
+    # type name
+    region_to_auction = {
+        rec['region']: rec for rec in availability if instance_types.get(
             rec['instance_type'], {}).get('name') == instance_type
     }
 
-    if not region_to_fid:
+    if not region_to_auction:
         raise MithrilError(
             f'Instance type not found or not available: {instance_type}')
 
-    logger.debug(
-        f'Available regions for {instance_type}: {list(region_to_fid.keys())}')
+    logger.debug(f'Available regions for {instance_type}: '
+                 f'{list(region_to_auction.keys())}')
 
     # Use provided region or select from available regions
     if region is None or region == 'default':
-        region = next(iter(region_to_fid))
+        region = next(iter(region_to_auction))
         logger.debug(f'Auto-selected region {region} for {instance_type}')
-    elif region not in region_to_fid:
+    elif region not in region_to_auction:
         raise MithrilError(
             f'Instance type \'{instance_type}\' is not available in '
             f'region \'{region}\'. '
-            f'Available regions: {list(region_to_fid.keys())}')
+            f'Available regions: {list(region_to_auction.keys())}')
 
-    instance_type_fid = region_to_fid[region]
+    auction = region_to_auction[region]
+    instance_type_fid = auction['instance_type']
     logger.debug(
         f'Using {instance_type} (FID: {instance_type_fid}) in {region}')
 
-    effective_limit_price = (limit_price if limit_price is not None else
-                             DEFAULT_LIMIT_PRICE)
+    if limit_price is None:
+        limit_price = _get_default_limit_price(instance_type_fid, region,
+                                               instance_quantity,
+                                               auction['last_instance_price'])
+        logger.info(f'No limit price set. Bidding ${limit_price:.2f} per '
+                    'instance per hour, just above the current market price.')
     bid_payload = {
         'project': config['project_id'],
         'region': region,
         'instance_type': instance_type_fid,
-        'limit_price': f'${effective_limit_price:.2f}',
+        'limit_price': f'${limit_price:.2f}',
         'instance_quantity': instance_quantity,
         'name': name,
         'launch_specification': {
